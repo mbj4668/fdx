@@ -25,14 +25,18 @@
 -type msg() :: {MsgName :: atom(), [FieldValue :: term()]}.
 -type msg_info() :: [{FieldName :: atom(), field_type()}].
 -type field_type() ::
-    %% int => FieldVaule :: integer()
-    {int, Resolution :: number, Decimals :: integer(), Unit :: atom()}
-    %% float => FieldVaule :: float()
-    | {float, Resolution :: number, Decimals :: integer(), Unit :: atom()}
-    %% time_of_day => FieldVaule :: integer() | 'Unknown'
+    %% int => FieldValue :: integer() | 'Unknown'
+    %% The value is Resolution * FieldValue, printed with Decimals decimals
+    {int, Resolution :: number(), Decimals :: non_neg_integer(), Unit :: atom()}
+    %% float => FieldValue :: float()
+    | {float, Unit :: atom()}
+    %% time_of_day => FieldValue :: integer() | 'Unknown'
     | time_of_day
-    %% date => FieldVaule :: {YYYY,MM,DD} | 'Unknown'
+    %% date => FieldValue :: {YYYY,MM,DD} | 'Unknown'
     | date
+    %% duration => FieldValue :: integer() (seconds) | 'Unknown'
+    | duration
+    %% undefined => FieldValue :: term(), printed as is
     | undefined.
 
 -define(END, 16#81).
@@ -95,7 +99,8 @@ decode_msg(16#01, <<AWS:16/little, AWA:16/little-signed>>) ->
     %% AWA: signed, negative = port.
     {fdxApparentWind, [chk_exception_int(16#ffff, AWS), AWA]};
 decode_msg(16#02, <<HDG:16/little, X>>) ->
-    %% 5 Hz.  Heading (the csv's HDC).  X is always 0x81 (sic!).
+    %% 5 Hz.  True heading (the csv's HDC, which Nexus Race describes
+    %% as "Heading Compass course (True)").  X is always 0x81 (sic!).
     {fdxHeading, [HDG, X]};
 decode_msg(16#04, <<Log:24/little>>) ->
     %% 1 Hz.  Total log, 0.01 nm.
@@ -135,11 +140,13 @@ decode_msg(16#14, <<TBS:16/little>>) ->
     {fdxTargetBoatSpeed, [chk_exception_int(16#ffff, TBS)]};
 decode_msg(16#17, <<WCV:16/little-signed, H, M, S>>) ->
     %% 0.5 Hz.  Waypoint closing velocity (0.01 kn), and time to
-    %% waypoint.  No data: 0080ffffff.
-    {fdxWaypointETA, [
-        chk_exception_int(-16#8000, WCV),
-        chk_exception_int(16#ffffff, (H bsl 16) bor (M bsl 8) bor S)
-    ]};
+    %% waypoint (hours, minutes, seconds).  No data: 0080ffffff.
+    TTG =
+        if
+            M < 60, S < 60 -> H * 3600 + M * 60 + S;
+            true -> 'Unknown'
+        end,
+    {fdxWaypointETA, [chk_exception_int(-16#8000, WCV), TTG]};
 decode_msg(16#20, <<LatDeg, LatMin:16/little, LonDeg, LonMin:16/little, F1, F2>>) ->
     %% 2 Hz.  GPS position.  Degrees + 0.001 minutes.
     %% F1 is 0xe0 (sometimes 0xe1, 0xe8) with fix, 0x00 without.
@@ -208,7 +215,7 @@ msg_info(fdxHeel) ->
 msg_info(fdxDepth) ->
     [{depth, {int, 0.01, 2, m}}, {x, undefined}];
 msg_info(fdxWaterTemp) ->
-    [{temp, {int, 1, undefined, 'C'}}];
+    [{temp, {int, 1, 0, 'C'}}];
 msg_info(fdxRudder) ->
     [{rudder, ?ANGLE}];
 msg_info(fdxMadeGood) ->
@@ -222,7 +229,7 @@ msg_info(fdxVariation) ->
 msg_info(fdxTargetBoatSpeed) ->
     [{tbs, {int, 0.01, 2, kn}}];
 msg_info(fdxWaypointETA) ->
-    [{wcv, {int, 0.01, 2, kn}}, {ttg, hms}];
+    [{wcv, {int, 0.01, 2, kn}}, {ttg, duration}];
 msg_info(fdxPosition) ->
     [{lat, {float, deg}}, {lon, {float, deg}}, {f1, undefined}, {f2, undefined}];
 msg_info(fdxSogCog) ->
@@ -320,45 +327,25 @@ fmt_val(_TypeInfo, Val, _Fields, _) when is_atom(Val) ->
 fmt_val(TypeInfo, Val, Fields, Pretty) ->
     case TypeInfo of
         {int, Resolution, Decimals, Units} ->
-            case Units of
-                'K' when Decimals == 2 ->
-                    ValC = Val - 27315,
-                    [
-                        io_lib:format("~.*f", [Decimals, ValC * Resolution]),
-                        " C"
-                    ];
-                'Pa' when Decimals == -2 ->
-                    ValBar = Val / 1000,
-                    [
-                        io_lib:format("~.3f", [ValBar]),
-                        " bar"
-                    ];
-                rad ->
-                    io_lib:format(
-                        "~.1f deg",
-                        [Val * Resolution * 180 / math:pi()]
-                    );
-                'rad/s' ->
-                    io_lib:format(
-                        "~.1f deg/s",
-                        [Val * Resolution * 180 / math:pi()]
-                    );
-                _ when Decimals /= undefined, Decimals > 0 ->
+            if
+                Decimals /= undefined, Decimals > 0 ->
                     [
                         io_lib:format("~.*f", [Decimals, Val * Resolution]),
                         fmt_units(Units)
                     ];
-                _ when Decimals /= undefined, Decimals < 0 ->
+                Decimals /= undefined, Decimals < 0 ->
                     [
                         io_lib:format("~p", [Val * Resolution]),
                         fmt_units(Units)
                     ];
-                _ ->
+                true ->
                     [io_lib:format("~p", [Val]), fmt_units(Units)]
             end;
-        hms ->
-            <<H, M, S>> = <<Val:24>>,
-            io_lib:format("~w:~2.2.0w:~2.2.0w", [H, M, S]);
+        duration ->
+            io_lib:format(
+                "~w:~2.2.0w:~2.2.0w",
+                [Val div 3600, (Val div 60) rem 60, Val rem 60]
+            );
         date ->
             {Y, Mo, D} = Val,
             io_lib:format("~w-~2.2.0w-~2.2.0w", [Y, Mo, D]);
@@ -369,29 +356,6 @@ fmt_val(TypeInfo, Val, Fields, Pretty) ->
             );
         {float, Units} ->
             [io_lib:format("~.5f", [Val]), fmt_units(Units)];
-        {enums, Enums} ->
-            case lists:keyfind(Val, 2, Enums) of
-                {Str, _} ->
-                    Str;
-                _ ->
-                    integer_to_list(Val)
-            end;
-        {enums, OtherFieldId, Enums} ->
-            case proplists:get_value(OtherFieldId, Fields) of
-                undefined ->
-                    integer_to_list(Val);
-                OtherVal ->
-                    case lists:keyfind({OtherVal, Val}, 2, Enums) of
-                        {Str, _} ->
-                            Str;
-                        _ ->
-                            integer_to_list(Val)
-                    end
-            end;
-        {bits, _Bits} ->
-            %% FIXME: NYI.  loop over all bits and see which ones are set
-            %% in Val.
-            integer_to_list(Val);
         _ when is_binary(Val), Pretty ->
             ValL = binary_to_list(Val),
             case printable_list(ValL) of
