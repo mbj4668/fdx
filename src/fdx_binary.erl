@@ -2,25 +2,25 @@
 %%% data read directly from the serial line.
 %%%
 %%% The data is a stream of FDX frames, each ending with 0x81.  The
-%%% stream itself has no timestamps, so each PDU is timestamped with
-%%% the time from the most recent fdxTime (0x24) PDU:
+%%% stream itself has no timestamps, so each message is timestamped with
+%%% the time from the most recent fdxTime (0x24) message:
 %%%
-%%%   - If the date is known (from the fdxTime PDU itself, or from the
+%%%   - If the date is known (from the fdxTime message itself, or from the
 %%%     `date` option), the time is milliseconds since the epoch (UTC).
 %%%     The `date` option is the UTC date when the data starts; the
 %%%     date is advanced by one day when the time of day wraps past
-%%%     midnight.  A date in an fdxTime PDU always takes precedence.
+%%%     midnight.  A date in an fdxTime message always takes precedence.
 %%%   - Otherwise the time is milliseconds since midnight (UTC).
-%%%   - PDUs before the first fdxTime PDU with a valid time get the time
+%%%   - Messages before the first fdxTime message with a valid time get the time
 %%%     `undefined`.
 %%%
-%%% fdxTime PDUs are sent at a fixed rate, slightly slower than 1 Hz;
+%%% fdxTime messages are sent at a fixed rate, slightly slower than 1 Hz;
 %%% with GPS fix a second is skipped now and then.  The period differs
 %%% between setups (1.008 s and 1.024 s have been seen).  Without GPS
-%%% fix, fdxTime PDUs are still sent, but with unknown time.  The time
-%%% is then estimated by adding the average PDU period, as measured
+%%% fix, fdxTime messages are still sent, but with unknown time.  The time
+%%% is then estimated by adding the average message period, as measured
 %%% while the time was known (or 1 s if no measurement), per fdxTime
-%%% PDU to the last time, until the GPS time is known again.
+%%% message to the last time, until the GPS time is known again.
 -module(fdx_binary).
 
 -export([read_binary_file/1, read_binary_file/3, read_binary_file/4]).
@@ -33,15 +33,15 @@
 -record(ts, {
     %% calendar:date() | undefined
     date,
-    %% time of day in milliseconds of the latest fdxTime PDU (known or
+    %% time of day in milliseconds of the latest fdxTime message (known or
     %% estimated), or undefined
     tod,
     %% current timestamp, see time()
     time,
     %% true if `tod` is a time from the GPS (i.e., not estimated)
     tod_known = false,
-    %% for measuring the fdxTime PDU period: number of seconds
-    %% elapsed over `period_n` consecutive fdxTime PDUs with known time
+    %% for measuring the fdxTime message period: number of seconds
+    %% elapsed over `period_n` consecutive fdxTime messages with known time
     period_secs = 0,
     period_n = 0
 }).
@@ -53,15 +53,15 @@
 -define(MIDNIGHT_WRAP, 12 * 3600 * 1000).
 
 -spec read_binary_file(FileName :: string()) ->
-    [{time(), fdx:pdu()}].
+    [{time(), fdx:msg()}].
 read_binary_file(FName) ->
     lists:reverse(
-        read_binary_file(FName, fun(TPDU, Acc) -> [TPDU | Acc] end, [])
+        read_binary_file(FName, fun(TMsg, Acc) -> [TMsg | Acc] end, [])
     ).
 
 -spec read_binary_file(
     FileName :: string(),
-    fun(({time(), fdx:pdu()}, Acc0 :: term()) -> Acc1 :: term()),
+    fun(({time(), fdx:msg()}, Acc0 :: term()) -> Acc1 :: term()),
     InitAcc :: term()
 ) ->
     Acc :: term().
@@ -70,7 +70,7 @@ read_binary_file(FName, F, InitAcc) ->
 
 -spec read_binary_file(
     FileName :: string(),
-    fun(({time(), fdx:pdu()}, Acc0 :: term()) -> Acc1 :: term()),
+    fun(({time(), fdx:msg()}, Acc0 :: term()) -> Acc1 :: term()),
     InitAcc :: term(),
     opts()
 ) ->
@@ -101,19 +101,19 @@ read_binary_fd(Fd, F, Acc, Buf, TS) ->
 
 decode_buf(Buf, F, Acc, TS) ->
     case fdx:decode(Buf) of
-        {PDU, Rest} ->
-            TS1 = update_time(PDU, TS),
-            decode_buf(Rest, F, F({TS1#ts.time, PDU}, Acc), TS1);
+        {Msg, Rest} ->
+            TS1 = update_time(Msg, TS),
+            decode_buf(Rest, F, F({TS1#ts.time, Msg}, Acc), TS1);
         need_more ->
             {Buf, Acc, TS}
     end.
 
-update_time({fdxTime, Fields}, #ts{date = Date0, tod = PrevTod} = TS0) ->
-    TS = measure_period(Fields, TS0),
-    Known = is_integer(proplists:get_value(time, Fields)),
+update_time({fdxTime, [MsgTime, MsgDate0, _X]}, #ts{date = Date0, tod = PrevTod} = TS0) ->
+    TS = measure_period(MsgTime, TS0),
+    Known = is_integer(MsgTime),
     Period = period_ms(TS),
     {Tod0, Date1} =
-        case proplists:get_value(time, Fields) of
+        case MsgTime of
             T when is_integer(T) ->
                 {T * 1000, Date0};
             _ when PrevTod == undefined ->
@@ -125,9 +125,9 @@ update_time({fdxTime, Fields}, #ts{date = Date0, tod = PrevTod} = TS0) ->
                 {PrevTod + Period, Date0}
         end,
     Date =
-        case proplists:get_value(date, Fields) of
-            {_, _, _} = PDUDate ->
-                PDUDate;
+        case MsgDate0 of
+            {_, _, _} = MsgDate ->
+                MsgDate;
             _ when Date1 == Date0,
                    Tod0 /= undefined,
                    PrevTod /= undefined,
@@ -150,11 +150,11 @@ update_time({fdxTime, Fields}, #ts{date = Date0, tod = PrevTod} = TS0) ->
 update_time(_, TS) ->
     TS.
 
-%% Measure the fdxTime PDU period over consecutive PDUs with known
+%% Measure the fdxTime message period over consecutive messages with known
 %% time.  Only steps of 1 or 2 seconds are counted (a skipped second
 %% gives a step of 2); anything else is a glitch or a gap in the data.
-measure_period(Fields, #ts{tod_known = true, tod = PrevTod} = TS) ->
-    case proplists:get_value(time, Fields) of
+measure_period(MsgTime, #ts{tod_known = true, tod = PrevTod} = TS) ->
+    case MsgTime of
         T when is_integer(T) ->
             case (T - PrevTod div 1000 + 86400) rem 86400 of
                 Step when Step == 1; Step == 2 ->
@@ -187,51 +187,51 @@ next_day(Date) ->
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
 
-tpdu(H, M, S, Date) ->
-    {fdxTime, [{time, H * 3600 + M * 60 + S}, {date, Date}, {x, 2}]}.
+tmsg(H, M, S, Date) ->
+    {fdxTime, [H * 3600 + M * 60 + S, Date, 2]}.
 
 time_test() ->
     T0 = #ts{},
     %% no date => time of day
-    #ts{time = 3600000} = update_time(tpdu(1, 0, 0, 'Unknown'), T0),
-    %% date from PDU
-    #ts{time = Abs} = update_time(tpdu(8, 16, 28, {2026, 5, 30}), T0),
+    #ts{time = 3600000} = update_time(tmsg(1, 0, 0, 'Unknown'), T0),
+    %% date from message
+    #ts{time = Abs} = update_time(tmsg(8, 16, 28, {2026, 5, 30}), T0),
     ?assertEqual(
         {{2026, 5, 30}, {8, 16, 28}},
         calendar:system_time_to_universal_time(Abs, millisecond)
     ),
     %% date from option, wraps past midnight
-    T1 = update_time(tpdu(23, 59, 59, 'Unknown'), #ts{date = {2026, 9, 17}}),
+    T1 = update_time(tmsg(23, 59, 59, 'Unknown'), #ts{date = {2026, 9, 17}}),
     #ts{date = {2026, 9, 18}, time = Abs2} =
-        update_time(tpdu(0, 0, 1, 'Unknown'), T1),
+        update_time(tmsg(0, 0, 1, 'Unknown'), T1),
     ?assertEqual(
         {{2026, 9, 18}, {0, 0, 1}},
         calendar:system_time_to_universal_time(Abs2, millisecond)
     ),
     %% small backwards step does not advance the date
-    #ts{date = {2026, 9, 17}} = update_time(tpdu(23, 59, 58, 'Unknown'), T1),
+    #ts{date = {2026, 9, 17}} = update_time(tmsg(23, 59, 58, 'Unknown'), T1),
     %% unknown time before any known time
-    #ts{time = undefined} = update_time(tpdu2('Unknown'), T0),
+    #ts{time = undefined} = update_time(tmsg2('Unknown'), T0),
     %% unknown time => estimated, also past midnight
-    T2 = update_time(tpdu2('Unknown'), T1),
+    T2 = update_time(tmsg2('Unknown'), T1),
     #ts{date = {2026, 9, 18}, tod = 0} = T2,
-    #ts{date = {2026, 9, 18}, tod = 1000} = update_time(tpdu2('Unknown'), T2),
+    #ts{date = {2026, 9, 18}, tod = 1000} = update_time(tmsg2('Unknown'), T2),
     %% back to known time
     #ts{date = {2026, 9, 18}, tod = 60000} =
-        update_time(tpdu(0, 1, 0, 'Unknown'), T2).
+        update_time(tmsg(0, 1, 0, 'Unknown'), T2).
 
 period_test() ->
     %% 3 steps of 1 s and one of 2 s => 1.25 s period
     TS = lists:foldl(
-        fun(Sec, Acc) -> update_time(tpdu(10, 0, Sec, 'Unknown'), Acc) end,
+        fun(Sec, Acc) -> update_time(tmsg(10, 0, Sec, 'Unknown'), Acc) end,
         #ts{},
         [0, 1, 2, 4, 5]
     ),
     #ts{period_secs = 5, period_n = 4} = TS,
-    #ts{tod = Tod} = update_time(tpdu2('Unknown'), TS),
+    #ts{tod = Tod} = update_time(tmsg2('Unknown'), TS),
     ?assertEqual(10 * 3600000 + 5000 + 1250, Tod).
 
-tpdu2(Time) ->
-    {fdxTime, [{time, Time}, {date, 'Unknown'}, {x, 2}]}.
+tmsg2(Time) ->
+    {fdxTime, [Time, 'Unknown', 2]}.
 
 -endif.

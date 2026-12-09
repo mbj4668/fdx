@@ -6,7 +6,7 @@
 
 -export([main/1]).
 
--define(CNT_PDUS, 1).
+-define(CNT_MSGS, 1).
 -define(CNT_ERRORS, 2).
 -define(CNT_SIZE, 2).
 
@@ -83,12 +83,7 @@ do_convert(Env, CmdStack, Quiet, InFmt0, OutFmt, PStr, OutFName, Date, InFName) 
         InFmt =
             case InFmt0 of
                 undefined ->
-                    case guess_format(InFName) of
-                        unknown ->
-                            throw([InFName, ": unknown format"]);
-                        InFmt1 ->
-                            InFmt1
-                    end;
+                    guess_format(InFName);
                 _ ->
                     InFmt0
             end,
@@ -118,12 +113,12 @@ do_convert(Env, CmdStack, Quiet, InFmt0, OutFmt, PStr, OutFName, Date, InFName) 
                     {
                         fun
                             ({_Time, {error, _, _} = Error}, Acc) ->
-                                counters:add(Cnts, ?CNT_PDUS, 1),
+                                counters:add(Cnts, ?CNT_MSGS, 1),
                                 ErrorF(Error),
                                 Acc;
-                            (TPDU, Acc) ->
-                                counters:add(Cnts, ?CNT_PDUS, 1),
-                                WriteF(fdx:fmt_pdu(TPDU, PStr)),
+                            (TMsg, Acc) ->
+                                counters:add(Cnts, ?CNT_MSGS, 1),
+                                WriteF(fdx:fmt_msg(TMsg, PStr)),
                                 Acc
                         end,
                         []
@@ -132,11 +127,11 @@ do_convert(Env, CmdStack, Quiet, InFmt0, OutFmt, PStr, OutFName, Date, InFName) 
                     {
                         fun
                             ({_Time, {error, _, _} = Error}, Acc) ->
-                                counters:add(Cnts, ?CNT_PDUS, 1),
+                                counters:add(Cnts, ?CNT_MSGS, 1),
                                 ErrorF(Error),
                                 Acc;
                             (_, Acc) ->
-                                counters:add(Cnts, ?CNT_PDUS, 1),
+                                counters:add(Cnts, ?CNT_MSGS, 1),
                                 Acc
                         end,
                         []
@@ -159,16 +154,17 @@ do_convert(Env, CmdStack, Quiet, InFmt0, OutFmt, PStr, OutFName, Date, InFName) 
                 end,
             if
                 (not Quiet) andalso (OutFmt == pretty orelse OutFmt == errors) ->
-                    PDUs = counters:get(Cnts, ?CNT_PDUS),
+                    Msgs = counters:get(Cnts, ?CNT_MSGS),
                     if
-                        PDUs > 0 ->
+                        Msgs > 0 ->
                             Errors = counters:get(Cnts, ?CNT_ERRORS),
                             io:format(
                                 standard_error,
-                                "Errors: ~w / ~.4f%\n",
+                                "Messages: ~w\nErrors: ~w / ~.4f%\n",
                                 [
+                                    Msgs,
                                     Errors,
-                                    100 * Errors / PDUs
+                                    100 * Errors / Msgs
                                 ]
                             );
                         true ->

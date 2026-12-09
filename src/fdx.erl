@@ -16,21 +16,32 @@
 %%%   DataChkSum is (0 xor Data0 xor Data1 xor ...).
 -module(fdx).
 
--export([type_info/2]).
--export([fmt_pdu/2, fmt_ms_time/1]).
+-export([msg_info/1]).
+-export([fmt_msg/2, fmt_ms_time/1]).
 -export([decode/1]).
 
--export_type([pdu/0]).
+-export_type([msg/0, msg_info/0, field_type/0]).
 
--type pdu() :: term().
+-type msg() :: {MsgName :: atom(), [FieldValue :: term()]}.
+-type msg_info() :: [{FieldName :: atom(), field_type()}].
+-type field_type() ::
+    %% int => FieldVaule :: integer()
+    {int, Resolution :: number, Decimals :: integer(), Unit :: atom()}
+    %% float => FieldVaule :: float()
+    | {float, Resolution :: number, Decimals :: integer(), Unit :: atom()}
+    %% time_of_day => FieldVaule :: integer() | 'Unknown'
+    | time_of_day
+    %% date => FieldVaule :: {YYYY,MM,DD} | 'Unknown'
+    | date
+    | undefined.
 
 -define(END, 16#81).
 
 %% Decodes the first frame in Bin.
-%% Returns {PDU, Rest}, where PDU is {error, Reason, Bytes} if the frame
+%% Returns {Msg, Rest}, where Msg is {error, Reason, Bytes} if the frame
 %% could not be decoded, or need_more if Bin doesn't hold a complete frame.
 -spec decode(Bin :: binary()) ->
-    {pdu() | {error, bad_data_checksum | bad_framing, binary()}, binary()}
+    {msg() | {error, bad_data_checksum | bad_framing, binary()}, binary()}
     | need_more.
 decode(<<?END, Rest/binary>>) ->
     %% stray end marker (e.g., at the start of a stream); skip it
@@ -40,7 +51,7 @@ decode(<<Id, Len, Chk0, Rest/binary>> = Buf) when Chk0 == (Id bxor Len) ->
         <<Data:Len/binary, Chk1, ?END, T/binary>> ->
             case binxor(Data) of
                 Chk1 ->
-                    {decode_pdu(Id, Data), T};
+                    {decode_msg(Id, Data), T};
                 _Else ->
                     {{error, bad_data_checksum, <<Id, Len, Chk0, Data/binary, Chk1>>}, T}
             end;
@@ -69,104 +80,88 @@ resync(Data) ->
 %%
 %% Field meanings, scaling and units were found by correlating raw
 %% fields in Nexus Race '.nxb' files with the '.csv' file that Nexus
-%% Race exported from the same session (see files/).  Speeds over
-%% water/ground are in knots, wind speeds in m/s (verified: TWS/TWA
-%% recomputed from AWS/AWA/BSP with these units match the csv).
+%% Race exported from the same session.  Speeds over
+%% water/ground are in knots, wind speeds in m/s.
 %%
 %% Angles: a full circle is 65536.  Directions (HDG, COG, ...) are
 %% unsigned (0..360), relative angles (AWA, TWA, heel, ...) are signed.
 %%
 %% Frame rates below are from a typical log (Hz, approximate).
-decode_pdu(16#00, <<BSP:16/little>>) ->
+decode_msg(16#00, <<BSP:16/little>>) ->
     %% 2 Hz.  Boat speed through water, 0.01 kn.
-    {fdxBoatSpeed, [{bsp, BSP}]};
-decode_pdu(16#01, <<AWS:16/little, AWA:16/little-signed>>) ->
+    {fdxBoatSpeed, [BSP]};
+decode_msg(16#01, <<AWS:16/little, AWA:16/little-signed>>) ->
     %% 4 Hz.  AWS: unit 0.01 m/s (0xffff = no data).
     %% AWA: signed, negative = port.
-    {fdxApparentWind, [
-        {aws, chk_exception_int(16#ffff, AWS)},
-        {awa, AWA}
-    ]};
-decode_pdu(16#02, <<HDG:16/little, X>>) ->
+    {fdxApparentWind, [chk_exception_int(16#ffff, AWS), AWA]};
+decode_msg(16#02, <<HDG:16/little, X>>) ->
     %% 5 Hz.  Heading (the csv's HDC).  X is always 0x81 (sic!).
-    {fdxHeading, [{hdg, HDG}, {x, X}]};
-decode_pdu(16#04, <<Log:24/little>>) ->
+    {fdxHeading, [HDG, X]};
+decode_msg(16#04, <<Log:24/little>>) ->
     %% 1 Hz.  Total log, 0.01 nm.
-    {fdxLog, [{log, Log}]};
-decode_pdu(16#05, <<Pitch:16/little-signed>>) ->
+    {fdxLog, [Log]};
+decode_msg(16#05, <<Pitch:16/little-signed>>) ->
     %% 2.5 Hz.  Pitch.
-    {fdxPitch, [{pitch, Pitch}]};
-decode_pdu(16#06, <<Heel:16/little-signed>>) ->
+    {fdxPitch, [Pitch]};
+decode_msg(16#06, <<Heel:16/little-signed>>) ->
     %% 2.5 Hz.  Heel, negative = port.
-    {fdxHeel, [{heel, Heel}]};
-decode_pdu(16#07, <<Depth:16/little, X>>) ->
+    {fdxHeel, [Heel]};
+decode_msg(16#07, <<Depth:16/little, X>>) ->
     %% 3 Hz.  Depth, 0.01 m.  X is always 0x36 (0x37 seen a few times).
-    {fdxDepth, [{depth, chk_exception_int(16#ffff, Depth)}, {x, X}]};
-decode_pdu(16#08, <<Temp:8/signed>>) ->
+    {fdxDepth, [chk_exception_int(16#ffff, Depth), X]};
+decode_msg(16#08, <<Temp:8/signed>>) ->
     %% 1 Hz.  Water temperature, whole degrees C.
-    {fdxWaterTemp, [{temp, Temp}]};
-decode_pdu(16#0d, <<Rudder:16/little-signed>>) ->
+    {fdxWaterTemp, [Temp]};
+decode_msg(16#0d, <<Rudder:16/little-signed>>) ->
     %% 5 Hz.  UNVERIFIED: rudder angle.  Always ffff in the logs we
     %% have (no rudder sensor), and Nexus Race's csv shows RDR as
     %% -0.0055 deg = -1 * 360 / 65536, i.e., it decodes ffff as a
-    %% signed angle.  Here ffff is treated as no data.  Sign
-    %% convention unknown.
-    {fdxRudder, [{rudder, chk_exception_int(-1, Rudder)}]};
-decode_pdu(16#10, <<DMG:16/little, CMG:16/little>>) ->
+    %% signed angle.  Here ffff is treated as no data.
+    {fdxRudder, [chk_exception_int(-1, Rudder)]};
+decode_msg(16#10, <<DMG:16/little, CMG:16/little>>) ->
     %% 1 Hz.  Distance made good (0.01 nm) and course made good.
-    {fdxMadeGood, [{dmg, DMG}, {cmg, CMG}]};
-decode_pdu(16#11, <<VMG:16/little-signed>>) ->
+    {fdxMadeGood, [DMG, CMG]};
+decode_msg(16#11, <<VMG:16/little-signed>>) ->
     %% 1.3 Hz.  VMG (to wind), 0.01 kn.
-    {fdxVMG, [{vmg, chk_exception_int(-16#8000, VMG)}]};
-decode_pdu(16#12, <<TWS:16/little, TWA:16/little-signed>>) ->
+    {fdxVMG, [chk_exception_int(-16#8000, VMG)]};
+decode_msg(16#12, <<TWS:16/little, TWA:16/little-signed>>) ->
     %% 4 Hz.  True wind.
-    {fdxTrueWind, [
-        {tws, chk_exception_int(16#ffff, TWS)},
-        {twa, TWA}
-    ]};
-decode_pdu(16#13, <<Var:16/little-signed>>) ->
+    {fdxTrueWind, [chk_exception_int(16#ffff, TWS), TWA]};
+decode_msg(16#13, <<Var:16/little-signed>>) ->
     %% 0.25 Hz.  Magnetic variation.
-    {fdxVariation, [{var, Var}]};
-decode_pdu(16#14, <<TBS:16/little>>) ->
+    {fdxVariation, [Var]};
+decode_msg(16#14, <<TBS:16/little>>) ->
     %% Target boat speed, 0.01 kn (0xffff = no data).
-    {fdxTargetBoatSpeed, [{tbs, chk_exception_int(16#ffff, TBS)}]};
-decode_pdu(16#17, <<WCV:16/little-signed, H, M, S>>) ->
+    {fdxTargetBoatSpeed, [chk_exception_int(16#ffff, TBS)]};
+decode_msg(16#17, <<WCV:16/little-signed, H, M, S>>) ->
     %% 0.5 Hz.  Waypoint closing velocity (0.01 kn), and time to
     %% waypoint.  No data: 0080ffffff.
     {fdxWaypointETA, [
-        {wcv, chk_exception_int(-16#8000, WCV)},
-        {ttg, chk_exception_int(16#ffffff, (H bsl 16) bor (M bsl 8) bor S)}
+        chk_exception_int(-16#8000, WCV),
+        chk_exception_int(16#ffffff, (H bsl 16) bor (M bsl 8) bor S)
     ]};
-decode_pdu(16#20, <<LatDeg, LatMin:16/little, LonDeg, LonMin:16/little, F1, F2>>) ->
+decode_msg(16#20, <<LatDeg, LatMin:16/little, LonDeg, LonMin:16/little, F1, F2>>) ->
     %% 2 Hz.  GPS position.  Degrees + 0.001 minutes.
     %% F1 is 0xe0 (sometimes 0xe1, 0xe8) with fix, 0x00 without.
     %% F2 is 0x00 or 0xff.  FIXME: hemisphere bits not known (all data
     %% is N/E).
-    {fdxPosition, [
-        {lat, LatDeg + LatMin / 60000},
-        {lon, LonDeg + LonMin / 60000},
-        {f1, F1},
-        {f2, F2}
-    ]};
-decode_pdu(16#21, <<SOG:16/little, COG:16/little>>) ->
+    {fdxPosition, [LatDeg + LatMin / 60000, LonDeg + LonMin / 60000, F1, F2]};
+decode_msg(16#21, <<SOG:16/little, COG:16/little>>) ->
     %% 1 Hz.  GPS SOG (0.01 kn) and COG.  ffffffff = no data.
-    {fdxSogCog, [
-        {sog, chk_exception_int(16#ffff, SOG)},
-        {cog, chk_exception_int(16#ffff, COG)}
-    ]};
-decode_pdu(16#22, <<BTW:16/little, CTS:16/little, DTW:24/little>>) ->
+    {fdxSogCog, [chk_exception_int(16#ffff, SOG), chk_exception_int(16#ffff, COG)]};
+decode_msg(16#22, <<BTW:16/little, CTS:16/little, DTW:24/little>>) ->
     %% 0.5 Hz.  Bearing and distance to waypoint (DTW in 0.001 nm), and
     %% course to steer.  ffffffffffffff = no data.
     {fdxWaypoint, [
-        {btw, chk_exception_int(16#ffff, BTW)},
-        {cts, chk_exception_int(16#ffff, CTS)},
-        {dtw, chk_exception_int(16#ffffff, DTW)}
+        chk_exception_int(16#ffff, BTW),
+        chk_exception_int(16#ffff, CTS),
+        chk_exception_int(16#ffffff, DTW)
     ]};
-decode_pdu(16#23, <<X:16/little, XTE:24/little-signed>>) ->
+decode_msg(16#23, <<X:16/little, XTE:24/little-signed>>) ->
     %% 0.5 Hz.  Cross track error, 0.001 nm.  X is always 0xffff.
     %% No data: ffff000080.
-    {fdxXTE, [{x, X}, {xte, chk_exception_int(-16#800000, XTE)}]};
-decode_pdu(16#24, <<H, M, S, Day, Month, Year, X>>) ->
+    {fdxXTE, [X, chk_exception_int(-16#800000, XTE)]};
+decode_msg(16#24, <<H, M, S, Day, Month, Year, X>>) ->
     %% 1 Hz.  GPS time (UTC) and date.  Day, Month, Year are 0xff if
     %% not known.  Year is years since 1998 (0x1c = 28 was seen on
     %% 2026-05-30).  The Nexus Race csv DATE column is days since
@@ -183,65 +178,67 @@ decode_pdu(16#24, <<H, M, S, Day, Month, Year, X>>) ->
             Year == 16#ff; Month == 16#ff; Day == 16#ff -> 'Unknown';
             true -> {1998 + Year, Month, Day}
         end,
-    {fdxTime, [
-        {time, Time},
-        {date, Date},
-        {x, X}
-    ]};
-decode_pdu(16#25, <<Set:16/little, Drift:16/little>>) ->
+    {fdxTime, [Time, Date, X]};
+decode_msg(16#25, <<Set:16/little, Drift:16/little>>) ->
     %% 0.5 Hz.  Current: set and drift (0.01 kn).  ffffffff = no data.
-    {fdxCurrent, [
-        {set, chk_exception_int(16#ffff, Set)},
-        {drift, chk_exception_int(16#ffff, Drift)}
-    ]};
-decode_pdu(16#27, <<From, To>>) ->
+    {fdxCurrent, [chk_exception_int(16#ffff, Set), chk_exception_int(16#ffff, Drift)]};
+decode_msg(16#27, <<From, To>>) ->
     %% 1 Hz.  Route: from/to waypoint numbers (the csv's DST is To).
     %% ffff = no route.
-    {fdxRouteLeg, [
-        {from, chk_exception_int(16#ff, From)},
-        {to, chk_exception_int(16#ff, To)}
-    ]};
-decode_pdu(Id, Data) ->
-    {unknown, [{id, Id}, {data, Data}]}.
+    {fdxRouteLeg, [chk_exception_int(16#ff, From), chk_exception_int(16#ff, To)]};
+decode_msg(Id, Data) ->
+    {unknown, [Id, Data]}.
 
+%% Returns the names and types of the fields in a message, in the same
+%% order as the values in the decoded message.
 -define(ANGLE, {int, 360 / 65536, 1, deg}).
-type_info(fdxBoatSpeed, bsp) -> {int, 0.01, 2, kn};
-type_info(fdxApparentWind, awa) -> ?ANGLE;
-type_info(fdxApparentWind, aws) -> {int, 0.01, 2, 'm/s'};
-type_info(fdxHeading, hdg) -> ?ANGLE;
-type_info(fdxLog, log) -> {int, 0.01, 2, nm};
-type_info(fdxPitch, pitch) -> ?ANGLE;
-type_info(fdxHeel, heel) -> ?ANGLE;
-type_info(fdxDepth, depth) -> {int, 0.01, 2, m};
-type_info(fdxWaterTemp, temp) -> {int, 1, undefined, 'C'};
-type_info(fdxRudder, rudder) -> ?ANGLE;
-type_info(fdxMadeGood, dmg) -> {int, 0.01, 2, nm};
-type_info(fdxMadeGood, cmg) -> ?ANGLE;
-type_info(fdxVMG, vmg) -> {int, 0.01, 2, kn};
-type_info(fdxTrueWind, twa) -> ?ANGLE;
-type_info(fdxTrueWind, tws) -> {int, 0.01, 2, 'm/s'};
-type_info(fdxVariation, var) -> ?ANGLE;
-type_info(fdxTargetBoatSpeed, tbs) -> {int, 0.01, 2, kn};
-type_info(fdxWaypointETA, wcv) -> {int, 0.01, 2, kn};
-type_info(fdxWaypointETA, ttg) -> hms;
-type_info(fdxPosition, lat) -> {float, deg};
-type_info(fdxPosition, lon) -> {float, deg};
-type_info(fdxSogCog, sog) -> {int, 0.01, 2, kn};
-type_info(fdxSogCog, cog) -> ?ANGLE;
-type_info(fdxWaypoint, btw) -> ?ANGLE;
-type_info(fdxWaypoint, cts) -> ?ANGLE;
-type_info(fdxWaypoint, dtw) -> {int, 0.001, 3, nm};
-type_info(fdxXTE, xte) -> {int, 0.001, 3, nm};
-type_info(fdxTime, time) -> tod;
-type_info(fdxTime, date) -> date;
-type_info(fdxCurrent, set) -> ?ANGLE;
-type_info(fdxCurrent, drift) -> {int, 0.01, 2, kn};
-type_info(_, _) -> undefined.
-
-pdu_info(fdxBoatSpeed) ->
-    [{bsp, {int, 0.01, 2, kn}}]);
-pdu_info(_, _) ->
-    undefined.
+-spec msg_info(MsgName :: atom()) -> msg_info().
+msg_info(fdxBoatSpeed) ->
+    [{bsp, {int, 0.01, 2, kn}}];
+msg_info(fdxApparentWind) ->
+    [{aws, {int, 0.01, 2, 'm/s'}}, {awa, ?ANGLE}];
+msg_info(fdxHeading) ->
+    [{hdg, ?ANGLE}, {x, undefined}];
+msg_info(fdxLog) ->
+    [{log, {int, 0.01, 2, nm}}];
+msg_info(fdxPitch) ->
+    [{pitch, ?ANGLE}];
+msg_info(fdxHeel) ->
+    [{heel, ?ANGLE}];
+msg_info(fdxDepth) ->
+    [{depth, {int, 0.01, 2, m}}, {x, undefined}];
+msg_info(fdxWaterTemp) ->
+    [{temp, {int, 1, undefined, 'C'}}];
+msg_info(fdxRudder) ->
+    [{rudder, ?ANGLE}];
+msg_info(fdxMadeGood) ->
+    [{dmg, {int, 0.01, 2, nm}}, {cmg, ?ANGLE}];
+msg_info(fdxVMG) ->
+    [{vmg, {int, 0.01, 2, kn}}];
+msg_info(fdxTrueWind) ->
+    [{tws, {int, 0.01, 2, 'm/s'}}, {twa, ?ANGLE}];
+msg_info(fdxVariation) ->
+    [{var, ?ANGLE}];
+msg_info(fdxTargetBoatSpeed) ->
+    [{tbs, {int, 0.01, 2, kn}}];
+msg_info(fdxWaypointETA) ->
+    [{wcv, {int, 0.01, 2, kn}}, {ttg, hms}];
+msg_info(fdxPosition) ->
+    [{lat, {float, deg}}, {lon, {float, deg}}, {f1, undefined}, {f2, undefined}];
+msg_info(fdxSogCog) ->
+    [{sog, {int, 0.01, 2, kn}}, {cog, ?ANGLE}];
+msg_info(fdxWaypoint) ->
+    [{btw, ?ANGLE}, {cts, ?ANGLE}, {dtw, {int, 0.001, 3, nm}}];
+msg_info(fdxXTE) ->
+    [{x, undefined}, {xte, {int, 0.001, 3, nm}}];
+msg_info(fdxTime) ->
+    [{time, time_of_day}, {date, date}, {x, undefined}];
+msg_info(fdxCurrent) ->
+    [{set, ?ANGLE}, {drift, {int, 0.01, 2, kn}}];
+msg_info(fdxRouteLeg) ->
+    [{from, undefined}, {to, undefined}];
+msg_info(unknown) ->
+    [{id, undefined}, {data, undefined}].
 
 binxor(Bin) ->
     binxor(Bin, 0).
@@ -259,21 +256,27 @@ chk_exception_int(MaxVal, Val) ->
             Val
     end.
 
--spec fmt_pdu({Time :: non_neg_integer(), pdu()}, boolean()) -> iodata().
-fmt_pdu({Time, {PDUName, Fields}}, Pretty) ->
+-spec fmt_msg({Time :: non_neg_integer(), msg()}, boolean()) -> iodata().
+fmt_msg({Time, {MsgName, Vals}}, Pretty) ->
     Fs =
         try
-            [fmt_field(PDUName, F, Fields, Pretty) || F <- Fields]
+            Infos = msg_info(MsgName),
+            %% Fields is used for type infos that refer to other fields
+            Fields = lists:zip([Name || {Name, _} <- Infos], Vals),
+            [
+                fmt_field(Name, TypeInfo, Val, Fields, Pretty)
+             || {{Name, TypeInfo}, Val} <- lists:zip(Infos, Vals)
+            ]
         catch
             _:_X:S ->
                 io:format("**ERROR: ~p\n~p\n", [_X, S]),
-                [io_lib:format("** FIELDS: ~p", [Fields])]
+                [io_lib:format("** VALUES: ~p", [Vals])]
         end,
     [
         fmt_ms_time(Time),
         io_lib:format(
             " ~w:",
-            [PDUName]
+            [MsgName]
         ),
         string:join(Fs, "; "),
         $\n
@@ -309,13 +312,13 @@ fmt_tod(Milliseconds) ->
         [Hr, Min, Sec, Ms]
     ).
 
-fmt_field(MsgName, {Name, Val}, Fields, Pretty) ->
-    [atom_to_list(Name), " = ", fmt_val(MsgName, Name, Val, Fields, Pretty)].
+fmt_field(Name, TypeInfo, Val, Fields, Pretty) ->
+    [atom_to_list(Name), " = ", fmt_val(TypeInfo, Val, Fields, Pretty)].
 
-fmt_val(_MsgName, _Name, Val, _Fields, _) when is_atom(Val) ->
+fmt_val(_TypeInfo, Val, _Fields, _) when is_atom(Val) ->
     atom_to_list(Val);
-fmt_val(MsgName, Name, Val, Fields, Pretty) ->
-    case type_info(MsgName, Name) of
+fmt_val(TypeInfo, Val, Fields, Pretty) ->
+    case TypeInfo of
         {int, Resolution, Decimals, Units} ->
             case Units of
                 'K' when Decimals == 2 ->
@@ -359,7 +362,7 @@ fmt_val(MsgName, Name, Val, Fields, Pretty) ->
         date ->
             {Y, Mo, D} = Val,
             io_lib:format("~w-~2.2.0w-~2.2.0w", [Y, Mo, D]);
-        tod ->
+        time_of_day ->
             io_lib:format(
                 "~2.2.0w:~2.2.0w:~2.2.0w",
                 [Val div 3600, (Val div 60) rem 60, Val rem 60]
@@ -445,7 +448,7 @@ pr1(Bin) ->
 
 basic_test() ->
     ?assertEqual(
-        {{fdxApparentWind, [{aws, 0}, {awa, 0}]}, <<>>},
+        {{fdxApparentWind, [0, 0]}, <<>>},
         decode(<<01, 04, 05, 0, 0, 0, 0, 0, 16#81>>)
     ).
 
@@ -453,7 +456,7 @@ sync_test() ->
     {{error, bad_framing, <<6, 9>>}, Rest} =
         decode(<<06, 09, 16#81, 01, 04, 05, 0, 0, 0, 0, 0, 16#81>>),
     ?assertEqual(
-        {{fdxApparentWind, [{aws, 0}, {awa, 0}]}, <<>>},
+        {{fdxApparentWind, [0, 0]}, <<>>},
         decode(Rest)
     ).
 

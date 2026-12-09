@@ -31,15 +31,15 @@
 -define(MIN_ABS_TIME, 1000000000).
 
 -spec read_dump_file(FileName :: string()) ->
-    [{time(), fdx:pdu()}].
+    [{time(), fdx:msg()}].
 read_dump_file(FName) ->
     lists:reverse(
-        read_dump_file(FName, fun(TPDU, Acc) -> [TPDU | Acc] end, [])
+        read_dump_file(FName, fun(TMsg, Acc) -> [TMsg | Acc] end, [])
     ).
 
 -spec read_dump_file(
     FileName :: string(),
-    fun(({time(), fdx:pdu()}, Acc0 :: term()) -> Acc1 :: term()),
+    fun(({time(), fdx:msg()}, Acc0 :: term()) -> Acc1 :: term()),
     InitAcc :: term()
 ) ->
     Acc :: term().
@@ -82,8 +82,8 @@ read_dump_fd(Fd, F, Acc, Buf, PrevT) ->
 
 decode_buf(Buf, T, F, Acc) ->
     case fdx:decode(Buf) of
-        {PDU, Rest} ->
-            decode_buf(Rest, T, F, F({T, PDU}, Acc));
+        {Msg, Rest} ->
+            decode_buf(Rest, T, F, F({T, Msg}, Acc));
         need_more ->
             {Buf, Acc}
     end.
