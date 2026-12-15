@@ -17,7 +17,7 @@
 -module(fdx).
 
 -export([msg_info/1]).
--export([fmt_msg/2, fmt_ms_time/1]).
+-export([fmt_msg/1, fmt_ms_time/1]).
 -export([decode/1]).
 
 -export_type([msg/0, msg_info/0, field_type/0]).
@@ -92,16 +92,17 @@ resync(Data) ->
 %%
 %% Frame rates below are from a typical log (Hz, approximate).
 decode_msg(16#00, <<BSP:16/little>>) ->
-    %% 2 Hz.  Boat speed through water, 0.01 kn.
-    {fdxBoatSpeed, [BSP]};
+    %% 2 Hz.  Boat speed through water, 0.01 kn (0xffff = no data).
+    {fdxBoatSpeed, [chk_exception_int(16#ffff, BSP)]};
 decode_msg(16#01, <<AWS:16/little, AWA:16/little-signed>>) ->
     %% 4 Hz.  AWS: unit 0.01 m/s (0xffff = no data).
     %% AWA: signed, negative = port.
     {fdxApparentWind, [chk_exception_int(16#ffff, AWS), AWA]};
 decode_msg(16#02, <<HDG:16/little, X>>) ->
     %% 5 Hz.  True heading (the csv's HDC, which Nexus Race describes
-    %% as "Heading Compass course (True)").  X is always 0x81 (sic!).
-    {fdxHeading, [HDG, X]};
+    %% as "Heading Compass course (True)").  0xffff = no data.
+    %% X is always 0x81 (sic!).
+    {fdxHeading, [chk_exception_int(16#ffff, HDG), X]};
 decode_msg(16#04, <<Log:24/little>>) ->
     %% 1 Hz.  Total log, 0.01 nm.
     {fdxLog, [Log]};
@@ -263,16 +264,13 @@ chk_exception_int(MaxVal, Val) ->
             Val
     end.
 
--spec fmt_msg({Time :: non_neg_integer(), msg()}, boolean()) -> iodata().
-fmt_msg({Time, {MsgName, Vals}}, Pretty) ->
+-spec fmt_msg({Time :: non_neg_integer(), msg()}) -> iodata().
+fmt_msg({Time, {MsgName, Vals}}) ->
     Fs =
         try
-            Infos = msg_info(MsgName),
-            %% Fields is used for type infos that refer to other fields
-            Fields = lists:zip([Name || {Name, _} <- Infos], Vals),
             [
-                fmt_field(Name, TypeInfo, Val, Fields, Pretty)
-             || {{Name, TypeInfo}, Val} <- lists:zip(Infos, Vals)
+                fmt_field(Name, TypeInfo, Val)
+             || {{Name, TypeInfo}, Val} <- lists:zip(msg_info(MsgName), Vals)
             ]
         catch
             _:_X:S ->
@@ -319,12 +317,12 @@ fmt_tod(Milliseconds) ->
         [Hr, Min, Sec, Ms]
     ).
 
-fmt_field(Name, TypeInfo, Val, Fields, Pretty) ->
-    [atom_to_list(Name), " = ", fmt_val(TypeInfo, Val, Fields, Pretty)].
+fmt_field(Name, TypeInfo, Val) ->
+    [atom_to_list(Name), " = ", fmt_val(TypeInfo, Val)].
 
-fmt_val(_TypeInfo, Val, _Fields, _) when is_atom(Val) ->
+fmt_val(_TypeInfo, Val) when is_atom(Val) ->
     atom_to_list(Val);
-fmt_val(TypeInfo, Val, Fields, Pretty) ->
+fmt_val(TypeInfo, Val) ->
     case TypeInfo of
         {int, Resolution, Decimals, Units} ->
             if
@@ -356,56 +354,14 @@ fmt_val(TypeInfo, Val, Fields, Pretty) ->
             );
         {float, Units} ->
             [io_lib:format("~.5f", [Val]), fmt_units(Units)];
-        _ when is_binary(Val), Pretty ->
-            ValL = binary_to_list(Val),
-            case printable_list(ValL) of
-                true ->
-                    [$", ValL, $"];
-                false when Pretty ->
-                    pr(Val)
-            end;
         _ ->
             io_lib:format("~w", [Val])
     end.
-
-printable_list(L) ->
-    lists:all(fun(Ch) -> Ch >= 32 end, L) andalso io_lib:printable_list(L).
 
 fmt_units(undefined) ->
     "";
 fmt_units(Units) ->
     [$\s | atom_to_list(Units)].
-
--define(is_pr(Ch),
-    ((Ch) == 32 orelse
-        ((Ch) >= 48 andalso (Ch) =< 57) orelse
-        ((Ch) >= 65 andalso (Ch) =< 122))
-).
--define(tr(Ch),
-    if
-        (Ch) == 32 -> $.;
-        true -> Ch
-    end
-).
-
-pr(<<>>) ->
-    "<<>>";
-pr(Bin) ->
-    ["<<", pr0(Bin), ">>"].
-
-pr0(<<A, B, C, Rest/binary>>) when ?is_pr(A), ?is_pr(B), ?is_pr(C) ->
-    [$", ?tr(A), ?tr(B), ?tr(C) | pr1(Rest)];
-pr0(<<A>>) ->
-    [integer_to_list(A)];
-pr0(<<A, Rest/binary>>) ->
-    [integer_to_list(A), $, | pr0(Rest)].
-
-pr1(<<A>>) when ?is_pr(A) ->
-    [?tr(A), $"];
-pr1(<<A, Rest/binary>>) when ?is_pr(A) ->
-    [?tr(A) | pr1(Rest)];
-pr1(Bin) ->
-    [$", $, | pr0(Bin)].
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").

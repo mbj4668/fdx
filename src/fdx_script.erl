@@ -59,12 +59,6 @@ cmd_convert() ->
                 type => {enum, [csv, pretty, nmea0183, errors]},
                 default => pretty
             },
-            #{
-                short => $P,
-                long => "pretty-strings",
-                type => flag,
-                help => "Try to detect strings in binary data"
-            },
             #{short => $o, name => outfile, type => file},
             #{
                 long => "date",
@@ -76,10 +70,10 @@ cmd_convert() ->
             }
         ],
         args => [#{name => infname, metavar => "INFILE", type => file}],
-        cb => fun do_convert/9
+        cb => fun do_convert/8
     }.
 
-do_convert(Env, CmdStack, Quiet, InFmt0, OutFmt, PStr, OutFName, Date, InFName) ->
+do_convert(Env, CmdStack, Quiet, InFmt0, OutFmt, OutFName, Date, InFName) ->
     try
         InFmt =
             case InFmt0 of
@@ -119,7 +113,7 @@ do_convert(Env, CmdStack, Quiet, InFmt0, OutFmt, PStr, OutFName, Date, InFName) 
                                 Acc;
                             (TMsg, Acc) ->
                                 counters:add(Cnts, ?CNT_MSGS, 1),
-                                WriteF(fdx:fmt_msg(TMsg, PStr)),
+                                WriteF(fdx:fmt_msg(TMsg)),
                                 Acc
                         end,
                         []
