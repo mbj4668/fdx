@@ -89,23 +89,28 @@ resync(Data) ->
 %%
 %% Angles: a full circle is 65536.  Directions (HDG, COG, ...) are
 %% unsigned (0..360), relative angles (AWA, TWA, heel, ...) are signed.
+%% Angles have no "no data" value of their own: every raw value is a
+%% valid angle (0xffff is 359.995 deg, or -1 count if signed).  In a
+%% message with a magnitude (speed, distance), the angles are 'Unknown'
+%% when the magnitude is.
 %%
 %% Frame rates below are from a typical log (Hz, approximate).
 decode_msg(16#00, <<BSP:16/little>>) ->
     %% 2 Hz.  Boat speed through water, 0.01 kn (0xffff = no data).
     {fdxBoatSpeed, [chk_exception_int(16#ffff, BSP)]};
-decode_msg(16#01, <<AWS:16/little, AWA:16/little-signed>>) ->
+decode_msg(16#01, <<AWS0:16/little, AWA:16/little-signed>>) ->
+    AWS = chk_exception_int(16#ffff, AWS0),
     %% 4 Hz.  AWS: unit 0.01 m/s (0xffff = no data).
     %% AWA: signed, negative = port.
-    {fdxApparentWind, [chk_exception_int(16#ffff, AWS), AWA]};
+    {fdxApparentWind, [AWS, angle_if(AWS, AWA)]};
 decode_msg(16#02, <<HDG:16/little, X>>) ->
     %% 5 Hz.  True heading (the csv's HDC, which Nexus Race describes
-    %% as "Heading Compass course (True)").  0xffff = no data.
+    %% as "Heading Compass course (True)").
     %% X is always 0x81 (sic!).
-    {fdxHeading, [chk_exception_int(16#ffff, HDG), X]};
+    {fdxHeading, [HDG, X]};
 decode_msg(16#04, <<Log:24/little>>) ->
-    %% 1 Hz.  Total log, 0.01 nm.
-    {fdxLog, [Log]};
+    %% 1 Hz.  Total log, 0.01 nm (0xffffff = no data).
+    {fdxLog, [chk_exception_int(16#ffffff, Log)]};
 decode_msg(16#05, <<Pitch:16/little-signed>>) ->
     %% 2.5 Hz.  Pitch.
     {fdxPitch, [Pitch]};
@@ -124,15 +129,18 @@ decode_msg(16#0d, <<Rudder:16/little-signed>>) ->
     %% -0.0055 deg = -1 * 360 / 65536, i.e., it decodes ffff as a
     %% signed angle.  Here ffff is treated as no data.
     {fdxRudder, [chk_exception_int(-1, Rudder)]};
-decode_msg(16#10, <<DMG:16/little, CMG:16/little>>) ->
+decode_msg(16#10, <<DMG0:16/little, CMG:16/little>>) ->
     %% 1 Hz.  Distance made good (0.01 nm) and course made good.
-    {fdxMadeGood, [DMG, CMG]};
+    %% DMG 0xffff = no data.
+    DMG = chk_exception_int(16#ffff, DMG0),
+    {fdxMadeGood, [DMG, angle_if(DMG, CMG)]};
 decode_msg(16#11, <<VMG:16/little-signed>>) ->
     %% 1.3 Hz.  VMG (to wind), 0.01 kn.
     {fdxVMG, [chk_exception_int(-16#8000, VMG)]};
-decode_msg(16#12, <<TWS:16/little, TWA:16/little-signed>>) ->
+decode_msg(16#12, <<TWS0:16/little, TWA:16/little-signed>>) ->
     %% 4 Hz.  True wind.
-    {fdxTrueWind, [chk_exception_int(16#ffff, TWS), TWA]};
+    TWS = chk_exception_int(16#ffff, TWS0),
+    {fdxTrueWind, [TWS, angle_if(TWS, TWA)]};
 decode_msg(16#13, <<Var:16/little-signed>>) ->
     %% 0.25 Hz.  Magnetic variation.
     {fdxVariation, [Var]};
@@ -152,28 +160,29 @@ decode_msg(16#20, <<LatDeg, LatMin:16/little, LonDeg, LonMin:16/little, F1, F2>>
     %% 2 Hz.  GPS position.  Degrees + 0.001 minutes.
     %% F1 is 0xe0 (sometimes 0xe1, 0xe8) with fix, 0x00 without.
     %% F2 is 0x00 or 0xff.  FIXME: hemisphere bits not known (all data
-    %% is N/E).
-    {fdxPosition, [LatDeg + LatMin / 60000, LonDeg + LonMin / 60000, F1, F2]};
-decode_msg(16#21, <<SOG:16/little, COG:16/little>>) ->
-    %% 1 Hz.  GPS SOG (0.01 kn) and COG.  ffffffff = no data.
-    {fdxSogCog, [chk_exception_int(16#ffff, SOG), chk_exception_int(16#ffff, COG)]};
-decode_msg(16#22, <<BTW:16/little, CTS:16/little, DTW:24/little>>) ->
+    %% is N/E).  LatDeg 0xff = no data.
+    if
+        LatDeg == 16#ff ->
+            {fdxPosition, ['Unknown', 'Unknown', F1, F2]};
+        true ->
+            {fdxPosition, [LatDeg + LatMin / 60000, LonDeg + LonMin / 60000, F1, F2]}
+    end;
+decode_msg(16#21, <<SOG0:16/little, COG:16/little>>) ->
+    %% 1 Hz.  GPS SOG (0.01 kn) and COG.  SOG 0xffff = no data.
+    SOG = chk_exception_int(16#ffff, SOG0),
+    {fdxSogCog, [SOG, angle_if(SOG, COG)]};
+decode_msg(16#22, <<BTW:16/little, CTS:16/little, DTW0:24/little>>) ->
     %% 0.5 Hz.  Bearing and distance to waypoint (DTW in 0.001 nm), and
-    %% course to steer.  ffffffffffffff = no data.
-    {fdxWaypoint, [
-        chk_exception_int(16#ffff, BTW),
-        chk_exception_int(16#ffff, CTS),
-        chk_exception_int(16#ffffff, DTW)
-    ]};
+    %% course to steer.  DTW 0xffffff = no data.
+    DTW = chk_exception_int(16#ffffff, DTW0),
+    {fdxWaypoint, [angle_if(DTW, BTW), angle_if(DTW, CTS), DTW]};
 decode_msg(16#23, <<X:16/little, XTE:24/little-signed>>) ->
     %% 0.5 Hz.  Cross track error, 0.001 nm.  X is always 0xffff.
     %% No data: ffff000080.
     {fdxXTE, [X, chk_exception_int(-16#800000, XTE)]};
 decode_msg(16#24, <<H, M, S, Day, Month, Year, X>>) ->
     %% 1 Hz.  GPS time (UTC) and date.  Day, Month, Year are 0xff if
-    %% not known.  Year is years since 1998 (0x1c = 28 was seen on
-    %% 2026-05-30).  The Nexus Race csv DATE column is days since
-    %% 1998-04-27 (10260 = 2026-05-30).  X is always 2.
+    %% not known.  Year is years since 1992.  X is always 2.
     %% Without GPS fix, all of H, M, S, Day, Month, Year are 0xff, but
     %% the message is still sent every second.
     Time =
@@ -183,13 +192,17 @@ decode_msg(16#24, <<H, M, S, Day, Month, Year, X>>) ->
         end,
     Date =
         if
-            Year == 16#ff; Month == 16#ff; Day == 16#ff -> 'Unknown';
-            true -> {1998 + Year, Month, Day}
+            %% this also rejects the GPS default before fix (31/12/253)
+            Day >= 1, Day =< 31, Month >= 1, Month =< 12, Year =< 100 ->
+                {1992 + Year, Month, Day};
+            true ->
+                'Unknown'
         end,
     {fdxTime, [Time, Date, X]};
-decode_msg(16#25, <<Set:16/little, Drift:16/little>>) ->
-    %% 0.5 Hz.  Current: set and drift (0.01 kn).  ffffffff = no data.
-    {fdxCurrent, [chk_exception_int(16#ffff, Set), chk_exception_int(16#ffff, Drift)]};
+decode_msg(16#25, <<Set:16/little, Drift0:16/little>>) ->
+    %% 0.5 Hz.  Current: set and drift (0.01 kn).  Drift 0xffff = no data.
+    Drift = chk_exception_int(16#ffff, Drift0),
+    {fdxCurrent, [angle_if(Drift, Set), Drift]};
 decode_msg(16#27, <<From, To>>) ->
     %% 1 Hz.  Route: from/to waypoint numbers (the csv's DST is To).
     %% ffff = no route.
@@ -255,6 +268,10 @@ binxor(<<H, T/binary>>, Xor) ->
     binxor(T, H bxor Xor);
 binxor(<<>>, Xor) ->
     Xor.
+
+%% Returns Angle, or 'Unknown' if the message's magnitude is 'Unknown'.
+angle_if('Unknown', _Angle) -> 'Unknown';
+angle_if(_Magnitude, Angle) -> Angle.
 
 chk_exception_int(MaxVal, Val) ->
     if
@@ -379,6 +396,46 @@ sync_test() ->
         {{fdxApparentWind, [0, 0]}, <<>>},
         decode(Rest)
     ).
+
+%% Builds a valid frame for Id and Data.
+frame(Id, Data) ->
+    <<Id, (byte_size(Data)), (Id bxor byte_size(Data)), Data/binary,
+      (binxor(Data)), ?END>>.
+
+dec(Id, Data) ->
+    {Msg, <<>>} = decode(frame(Id, Data)),
+    Msg.
+
+date_test() ->
+    ?assertMatch({fdxTime, [_, {2020, 5, 30}, 2]},
+                 dec(16#24, <<10, 0, 0, 30, 5, 28, 2>>)),
+    ?assertMatch({fdxTime, ['Unknown', 'Unknown', 2]},
+                 dec(16#24, <<16#ff, 16#ff, 16#ff, 16#ff, 16#ff, 16#ff, 2>>)),
+    %% GPS default before fix
+    ?assertMatch({fdxTime, [_, 'Unknown', 2]},
+                 dec(16#24, <<10, 0, 0, 31, 12, 253, 2>>)).
+
+angle_test() ->
+    %% 0xffff is a valid angle
+    ?assertEqual({fdxHeading, [16#ffff, 16#81]},
+                 dec(16#02, <<16#ff, 16#ff, 16#81>>)),
+    ?assertEqual({fdxSogCog, [100, 16#ffff]},
+                 dec(16#21, <<100, 0, 16#ff, 16#ff>>)),
+    %% ... but unknown when the magnitude is
+    ?assertEqual({fdxSogCog, ['Unknown', 'Unknown']},
+                 dec(16#21, <<16#ff, 16#ff, 0, 1>>)),
+    ?assertEqual({fdxTrueWind, ['Unknown', 'Unknown']},
+                 dec(16#12, <<16#ff, 16#ff, 0, 1>>)),
+    ?assertEqual({fdxCurrent, ['Unknown', 'Unknown']},
+                 dec(16#25, <<0, 1, 16#ff, 16#ff>>)),
+    ?assertEqual({fdxMadeGood, ['Unknown', 'Unknown']},
+                 dec(16#10, <<16#ff, 16#ff, 0, 1>>)).
+
+no_data_test() ->
+    ?assertEqual({fdxLog, ['Unknown']},
+                 dec(16#04, <<16#ff, 16#ff, 16#ff>>)),
+    ?assertEqual({fdxPosition, ['Unknown', 'Unknown', 0, 16#ff]},
+                 dec(16#20, <<16#ff, 0, 0, 16#ff, 0, 0, 0, 16#ff>>)).
 
 checksum_test() ->
     ?assertMatch(
