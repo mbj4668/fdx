@@ -27,6 +27,8 @@
 
 -export_type([time/0, opts/0]).
 
+-include_lib("kernel/include/file.hrl").
+
 -type time() :: non_neg_integer() | undefined.
 -type opts() :: #{date => calendar:date()}.
 
@@ -81,20 +83,66 @@ read_binary_file(FName, F, InitAcc, Opts) ->
             true -> [compressed];
             false -> []
         end,
-    {ok, Fd} = file:open(FName, [read, raw, binary, read_ahead] ++ ZOpts),
+    %% A read waits until it has got all the bytes asked for (or eof).
+    %% That's fine for a regular file, where we use read_ahead and big
+    %% reads for speed.  But for a device (e.g., the GND-10's serial
+    %% port) a 1024 byte read would wait for ~3 s of FDX data, and
+    %% read_ahead for minutes, so there we read byte by byte, and
+    %% messages are delivered as soon as they are received.
+    {ROpts, ReadSize} =
+        case file:read_file_info(FName) of
+            {ok, #file_info{type = regular}} ->
+                {[read_ahead], 1024};
+            {ok, #file_info{type = device}} ->
+                set_raw_tty(FName),
+                {[], 1};
+            _ ->
+                {[], 1}
+        end,
+    {ok, Fd} = file:open(FName, [read, raw, binary] ++ ROpts ++ ZOpts),
     TS = #ts{date = maps:get(date, Opts, undefined)},
     try
-        read_binary_fd(Fd, F, InitAcc, <<>>, TS)
+        read_binary_fd(Fd, ReadSize, F, InitAcc, <<>>, TS)
     after
         file:close(Fd)
     end.
 
-read_binary_fd(Fd, F, Acc, Buf, TS) ->
-    case file:read(Fd, 1024) of
+%% Puts a serial port in raw mode, so that the FDX bytes are passed
+%% through untouched; by default the tty driver treats the data as typed
+%% text: e.g., reads wait for a newline, 0x04 means end of file, and
+%% 0x03, 0x11, 0x13, 0x7f... are removed.  Echo is turned off as well, so
+%% that the received data isn't sent back.  Erlang can't set terminal
+%% modes itself, so we run stty (with the device as stdin, which works on
+%% both Linux and BSD/macOS).  Errors are ignored, since the device may
+%% not be a tty at all.
+set_raw_tty(Dev) ->
+    case os:find_executable("sh") of
+        false ->
+            ok;
+        Sh ->
+            Port = open_port(
+                {spawn_executable, Sh},
+                [
+                    {args, ["-c", "stty raw -echo < \"$1\" 2>/dev/null", "sh", Dev]},
+                    exit_status,
+                    stderr_to_stdout
+                ]
+            ),
+            wait_port_exit(Port)
+    end.
+
+wait_port_exit(Port) ->
+    receive
+        {Port, {data, _}} -> wait_port_exit(Port);
+        {Port, {exit_status, _}} -> ok
+    end.
+
+read_binary_fd(Fd, ReadSize, F, Acc, Buf, TS) ->
+    case file:read(Fd, ReadSize) of
         {ok, Data} ->
             {Buf1, Acc1, TS1} =
                 decode_buf(<<Buf/binary, Data/binary>>, F, Acc, TS),
-            read_binary_fd(Fd, F, Acc1, Buf1, TS1);
+            read_binary_fd(Fd, ReadSize, F, Acc1, Buf1, TS1);
         eof ->
             Acc
     end.
