@@ -45,7 +45,8 @@
 %% Returns {Msg, Rest}, where Msg is {error, Reason, Bytes} if the frame
 %% could not be decoded, or need_more if Bin doesn't hold a complete frame.
 -spec decode(Bin :: binary()) ->
-    {msg() | {error, bad_data_checksum | bad_framing, binary()}, binary()}
+    {ok, msg(), binary()}
+    | {error, {bad_data_checksum | bad_framing, binary()}, binary()}
     | need_more.
 decode(<<?END, Rest/binary>>) ->
     %% stray end marker (e.g., at the start of a stream); skip it
@@ -55,9 +56,9 @@ decode(<<Id, Len, Chk0, Rest/binary>> = Buf) when Chk0 == (Id bxor Len) ->
         <<Data:Len/binary, Chk1, ?END, T/binary>> ->
             case binxor(Data) of
                 Chk1 ->
-                    {decode_msg(Id, Data), T};
+                    {ok, decode_msg(Id, Data), T};
                 _Else ->
-                    {{error, bad_data_checksum, <<Id, Len, Chk0, Data/binary, Chk1>>}, T}
+                    {error, {bad_data_checksum, <<Id, Len, Chk0, Data/binary, Chk1>>}, T}
             end;
         _ when byte_size(Rest) >= Len + 2 ->
             %% header checksum matched by accident; not a real frame
@@ -75,7 +76,7 @@ decode(Data) ->
 resync(Data) ->
     case binary:split(Data, <<?END>>) of
         [Garbage, Rest] ->
-            {{error, bad_framing, Garbage}, Rest};
+            {error, {bad_framing, Garbage}, Rest};
         _ ->
             need_more
     end.
@@ -385,61 +386,82 @@ fmt_units(Units) ->
 
 basic_test() ->
     ?assertEqual(
-        {{fdxApparentWind, [0, 0]}, <<>>},
+        {ok, {fdxApparentWind, [0, 0]}, <<>>},
         decode(<<01, 04, 05, 0, 0, 0, 0, 0, 16#81>>)
     ).
 
 sync_test() ->
-    {{error, bad_framing, <<6, 9>>}, Rest} =
+    {error, {bad_framing, <<6, 9>>}, Rest} =
         decode(<<06, 09, 16#81, 01, 04, 05, 0, 0, 0, 0, 0, 16#81>>),
     ?assertEqual(
-        {{fdxApparentWind, [0, 0]}, <<>>},
+        {ok, {fdxApparentWind, [0, 0]}, <<>>},
         decode(Rest)
     ).
 
 %% Builds a valid frame for Id and Data.
 frame(Id, Data) ->
-    <<Id, (byte_size(Data)), (Id bxor byte_size(Data)), Data/binary,
-      (binxor(Data)), ?END>>.
+    <<Id, (byte_size(Data)), (Id bxor byte_size(Data)), Data/binary, (binxor(Data)), ?END>>.
 
 dec(Id, Data) ->
-    {Msg, <<>>} = decode(frame(Id, Data)),
+    {ok, Msg, <<>>} = decode(frame(Id, Data)),
     Msg.
 
 date_test() ->
-    ?assertMatch({fdxTime, [_, {2020, 5, 30}, 2]},
-                 dec(16#24, <<10, 0, 0, 30, 5, 28, 2>>)),
-    ?assertMatch({fdxTime, ['Unknown', 'Unknown', 2]},
-                 dec(16#24, <<16#ff, 16#ff, 16#ff, 16#ff, 16#ff, 16#ff, 2>>)),
+    ?assertMatch(
+        {fdxTime, [_, {2020, 5, 30}, 2]},
+        dec(16#24, <<10, 0, 0, 30, 5, 28, 2>>)
+    ),
+    ?assertMatch(
+        {fdxTime, ['Unknown', 'Unknown', 2]},
+        dec(16#24, <<16#ff, 16#ff, 16#ff, 16#ff, 16#ff, 16#ff, 2>>)
+    ),
     %% GPS default before fix
-    ?assertMatch({fdxTime, [_, 'Unknown', 2]},
-                 dec(16#24, <<10, 0, 0, 31, 12, 253, 2>>)).
+    ?assertMatch(
+        {fdxTime, [_, 'Unknown', 2]},
+        dec(16#24, <<10, 0, 0, 31, 12, 253, 2>>)
+    ).
 
 angle_test() ->
     %% 0xffff is a valid angle
-    ?assertEqual({fdxHeading, [16#ffff, 16#81]},
-                 dec(16#02, <<16#ff, 16#ff, 16#81>>)),
-    ?assertEqual({fdxSogCog, [100, 16#ffff]},
-                 dec(16#21, <<100, 0, 16#ff, 16#ff>>)),
+    ?assertEqual(
+        {fdxHeading, [16#ffff, 16#81]},
+        dec(16#02, <<16#ff, 16#ff, 16#81>>)
+    ),
+    ?assertEqual(
+        {fdxSogCog, [100, 16#ffff]},
+        dec(16#21, <<100, 0, 16#ff, 16#ff>>)
+    ),
     %% ... but unknown when the magnitude is
-    ?assertEqual({fdxSogCog, ['Unknown', 'Unknown']},
-                 dec(16#21, <<16#ff, 16#ff, 0, 1>>)),
-    ?assertEqual({fdxTrueWind, ['Unknown', 'Unknown']},
-                 dec(16#12, <<16#ff, 16#ff, 0, 1>>)),
-    ?assertEqual({fdxCurrent, ['Unknown', 'Unknown']},
-                 dec(16#25, <<0, 1, 16#ff, 16#ff>>)),
-    ?assertEqual({fdxMadeGood, ['Unknown', 'Unknown']},
-                 dec(16#10, <<16#ff, 16#ff, 0, 1>>)).
+    ?assertEqual(
+        {fdxSogCog, ['Unknown', 'Unknown']},
+        dec(16#21, <<16#ff, 16#ff, 0, 1>>)
+    ),
+    ?assertEqual(
+        {fdxTrueWind, ['Unknown', 'Unknown']},
+        dec(16#12, <<16#ff, 16#ff, 0, 1>>)
+    ),
+    ?assertEqual(
+        {fdxCurrent, ['Unknown', 'Unknown']},
+        dec(16#25, <<0, 1, 16#ff, 16#ff>>)
+    ),
+    ?assertEqual(
+        {fdxMadeGood, ['Unknown', 'Unknown']},
+        dec(16#10, <<16#ff, 16#ff, 0, 1>>)
+    ).
 
 no_data_test() ->
-    ?assertEqual({fdxLog, ['Unknown']},
-                 dec(16#04, <<16#ff, 16#ff, 16#ff>>)),
-    ?assertEqual({fdxPosition, ['Unknown', 'Unknown', 0, 16#ff]},
-                 dec(16#20, <<16#ff, 0, 0, 16#ff, 0, 0, 0, 16#ff>>)).
+    ?assertEqual(
+        {fdxLog, ['Unknown']},
+        dec(16#04, <<16#ff, 16#ff, 16#ff>>)
+    ),
+    ?assertEqual(
+        {fdxPosition, ['Unknown', 'Unknown', 0, 16#ff]},
+        dec(16#20, <<16#ff, 0, 0, 16#ff, 0, 0, 0, 16#ff>>)
+    ).
 
 checksum_test() ->
     ?assertMatch(
-        {{error, bad_data_checksum, _}, <<>>},
+        {error, {bad_data_checksum, _}, <<>>},
         decode(<<01, 04, 05, 0, 0, 0, 1, 0, 16#81>>)
     ).
 

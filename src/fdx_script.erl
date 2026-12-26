@@ -1,7 +1,7 @@
 %%% Implementation of the `fdx` command line tool.
 %%%
 %%% Reads 'binary' (e.g., 'nxb') and 'dump' files, and converts to
-%%% 'csv', NMEA 0183 or pretty text.
+%%% pretty text.
 -module(fdx_script).
 
 -export([main/1]).
@@ -40,8 +40,6 @@ cmd_convert() ->
                     " file contents."},
                 {dl, "Supported output formats are:", [
                     {"pretty", "Human readable"},
-                    {"csv", "TBD"},
-                    {"nmea0183", "NMEA 0183 sentences"},
                     {"errors", "Print errors"}
                 ]}
             ]},
@@ -56,7 +54,7 @@ cmd_convert() ->
             #{
                 short => $f,
                 long => "outfmt",
-                type => {enum, [csv, pretty, nmea0183, errors]},
+                type => {enum, [pretty, errors]},
                 default => pretty
             },
             #{short => $o, name => outfile, type => file},
@@ -83,8 +81,6 @@ do_convert(Env, CmdStack, Quiet, InFmt0, OutFmt, OutFName, Date, InFName) ->
                     InFmt0
             end,
         if
-            OutFmt == csv ->
-                throw("csv output is not yet implemented");
             true ->
                 ok
         end,
@@ -107,7 +103,7 @@ do_convert(Env, CmdStack, Quiet, InFmt0, OutFmt, OutFName, Date, InFName) ->
                 pretty ->
                     {
                         fun
-                            ({_Time, {error, _, _} = Error}, Acc) ->
+                            ({_Time, {error, _} = Error}, Acc) ->
                                 counters:add(Cnts, ?CNT_MSGS, 1),
                                 ErrorF(Error),
                                 Acc;
@@ -118,25 +114,10 @@ do_convert(Env, CmdStack, Quiet, InFmt0, OutFmt, OutFName, Date, InFName) ->
                         end,
                         []
                     };
-                nmea0183 ->
-                    {
-                        fun
-                            ({_Time, {error, _, _} = Error}, St) ->
-                                counters:add(Cnts, ?CNT_MSGS, 1),
-                                ErrorF(Error),
-                                St;
-                            (TMsg, St0) ->
-                                counters:add(Cnts, ?CNT_MSGS, 1),
-                                {Sentences, St1} = fdx_nmea0183:encode(TMsg, St0),
-                                WriteF(Sentences),
-                                St1
-                        end,
-                        fdx_nmea0183:init()
-                    };
                 errors ->
                     {
                         fun
-                            ({_Time, {error, _, _} = Error}, Acc) ->
+                            ({_Time, {error, _} = Error}, Acc) ->
                                 counters:add(Cnts, ?CNT_MSGS, 1),
                                 ErrorF(Error),
                                 Acc;
@@ -163,7 +144,7 @@ do_convert(Env, CmdStack, Quiet, InFmt0, OutFmt, OutFName, Date, InFName) ->
                         fdx_dump:read_dump_file(InFName, F, FInitState)
                 end,
             if
-                (not Quiet) andalso OutFmt /= csv ->
+                (not Quiet) ->
                     Msgs = counters:get(Cnts, ?CNT_MSGS),
                     if
                         Msgs > 0 ->

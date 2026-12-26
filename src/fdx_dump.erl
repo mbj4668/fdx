@@ -82,8 +82,10 @@ read_dump_fd(Fd, F, Acc, Buf, PrevT) ->
 
 decode_buf(Buf, T, F, Acc) ->
     case fdx:decode(Buf) of
-        {Msg, Rest} ->
+        {ok, Msg, Rest} ->
             decode_buf(Rest, T, F, F({T, Msg}, Acc));
+        {error, Error, Rest} ->
+            decode_buf(Rest, T, F, F({T, {error, Error}}, Acc));
         need_more ->
             {Buf, Acc}
     end.
@@ -119,5 +121,34 @@ decode_dump_test() ->
         {29, <<1, 4, 5, 255, 255, 0, 0, 0, 16#81>>},
         decode_dump(<<"0.029944 9\t01 04 05 ff ff 00 00 00 81\n">>)
     ).
+
+read_dump_file_test() ->
+    %% garbage, a good frame split over two lines, and a frame with a
+    %% bad data checksum
+    Data =
+        <<"# comment\n"
+          "0.100 3 06 09 81\n"
+          "0.100 4 01 04 05 00\n"
+          "0.100 5 00 00 00 00 81\n"
+          "0.100 9 01 04 05 00 00 00 01 00 81\n">>,
+    FName = filename:join(
+        os:getenv("TMPDIR", "/tmp"),
+        "fdx_dump_test." ++ os:getpid()
+    ),
+    ok = file:write_file(FName, Data),
+    try
+        ?assertEqual(
+            [
+                %% at least 6 bytes are needed to detect bad framing, so
+                %% it's reported when the second line is read
+                {200, {error, {bad_framing, <<6, 9>>}}},
+                {300, {fdxApparentWind, [0, 0]}},
+                {400, {error, {bad_data_checksum, <<1, 4, 5, 0, 0, 0, 1, 0>>}}}
+            ],
+            read_dump_file(FName)
+        )
+    after
+        file:delete(FName)
+    end.
 
 -endif.

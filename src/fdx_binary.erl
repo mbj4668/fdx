@@ -149,9 +149,11 @@ read_binary_fd(Fd, ReadSize, F, Acc, Buf, TS) ->
 
 decode_buf(Buf, F, Acc, TS) ->
     case fdx:decode(Buf) of
-        {Msg, Rest} ->
+        {ok, Msg, Rest} ->
             TS1 = update_time(Msg, TS),
             decode_buf(Rest, F, F({TS1#ts.time, Msg}, Acc), TS1);
+        {error, Error, Rest} ->
+            decode_buf(Rest, F, F({TS#ts.time, {error, Error}}, Acc), TS);
         need_more ->
             {Buf, Acc, TS}
     end.
@@ -281,5 +283,32 @@ period_test() ->
 
 tmsg2(Time) ->
     {fdxTime, [Time, 'Unknown', 2]}.
+
+read_binary_file_test() ->
+    %% garbage, a time message (01:00:00, no date), a frame with a bad
+    %% data checksum, and a good frame
+    Data =
+        <<6, 9, 16#81,
+          16#24, 7, 16#23, 1, 0, 0, 16#ff, 16#ff, 16#ff, 2, 16#fc, 16#81,
+          1, 4, 5, 0, 0, 0, 1, 0, 16#81,
+          1, 4, 5, 0, 0, 0, 0, 0, 16#81>>,
+    FName = filename:join(
+        os:getenv("TMPDIR", "/tmp"),
+        "fdx_binary_test." ++ os:getpid()
+    ),
+    ok = file:write_file(FName, Data),
+    try
+        ?assertEqual(
+            [
+                {undefined, {error, {bad_framing, <<6, 9>>}}},
+                {3600000, {fdxTime, [3600, 'Unknown', 2]}},
+                {3600000, {error, {bad_data_checksum, <<1, 4, 5, 0, 0, 0, 1, 0>>}}},
+                {3600000, {fdxApparentWind, [0, 0]}}
+            ],
+            read_binary_file(FName)
+        )
+    after
+        file:delete(FName)
+    end.
 
 -endif.
